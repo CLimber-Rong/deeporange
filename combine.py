@@ -46,7 +46,7 @@ class ImageRecord:
 @dataclass(frozen=True)
 class ManifestSource:
     path: Path
-    count: int
+    images: tuple[Path, ...]
 
 
 class DatasetCombiner:
@@ -67,9 +67,16 @@ class DatasetCombiner:
             (self.root / "数据源" / source, self.root / output)
             for source, output in self.CATEGORIES
         )
+        validation_names = {
+            path.name.casefold()
+            for _, output in self.CATEGORIES
+            for directory in (self.root / "验证集" / output,)
+            if directory.is_dir()
+            for path in self.image_files(directory)
+        }
         try:
             manifests = tuple(
-                self.load_manifest(source / MANIFEST_FILENAME)
+                self.load_manifest(source / MANIFEST_FILENAME, validation_names)
                 for source, _ in categories
             )
             for source, output in categories:
@@ -130,32 +137,22 @@ class DatasetCombiner:
             print(f"[{source_root.name}] 未找到来源子目录。")
 
         for source in manifest_sources:
-            images = self.image_files(source.path)
             relative_path = source.path.relative_to(self.root.resolve()).as_posix()
-            selected = sorted(
-                sorted(
-                    images,
-                    key=lambda image: sha256(
-                        f"{MANIFEST_RANDOM_SEED}:{relative_path}/{image.name}".encode(
-                            "utf-8"
-                        )
-                    ).digest(),
-                )[: source.count],
-                key=self.path_sort_key,
-            )
             group_copied = self.copy_group(
-                source.path, selected, output_root, used_names
+                source.path, list(source.images), output_root, used_names
             )
             copied += group_copied
             print(
-                f"[manifest] {relative_path}: 选取 {source.count} 张，复制 {group_copied} 张"
+                f"[manifest] {relative_path}: 选取 {len(source.images)} 张，复制 {group_copied} 张"
             )
 
         normalized = self.normalize_output(output_root)
         print(f"[整理] {output_root.name}：输出图片已统一为正方形，修正 {normalized} 张图片。")
         return copied
 
-    def load_manifest(self, manifest_path: Path) -> tuple[ManifestSource, ...]:
+    def load_manifest(
+        self, manifest_path: Path, validation_names: set[str]
+    ) -> tuple[ManifestSource, ...]:
         if manifest_path.is_symlink():
             raise ValueError(f"manifest 不能是符号链接：{manifest_path}")
         if not manifest_path.exists():
@@ -198,12 +195,25 @@ class DatasetCombiner:
             if path_key in seen:
                 raise ValueError(f"sources[{index}].path 重复：{raw_path}")
             seen.add(path_key)
-            available = len(self.image_files(source_path))
-            if count > available:
+            relative = source_path.relative_to(project_root).as_posix()
+            eligible = [
+                path for path in self.image_files(source_path)
+                if path.name.casefold() not in validation_names
+            ]
+            if count > len(eligible):
                 raise ValueError(
-                    f"sources[{index}] 需要 {count} 张，目录只有 {available} 张：{raw_path}"
+                    f"sources[{index}] 需要 {count} 张，排除验证集同名图片后只有 {len(eligible)} 张：{raw_path}"
                 )
-            sources.append(ManifestSource(source_path, count))
+            selected = sorted(
+                sorted(
+                    eligible,
+                    key=lambda image: sha256(
+                        f"{MANIFEST_RANDOM_SEED}:{relative}/{image.name}".encode("utf-8")
+                    ).digest(),
+                )[:count],
+                key=self.path_sort_key,
+            )
+            sources.append(ManifestSource(source_path, tuple(selected)))
         return tuple(sources)
 
     def copy_group(
